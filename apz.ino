@@ -1,4 +1,3 @@
-
 #include <WiFi.h>
 #include <WebServer.h>
 
@@ -11,13 +10,24 @@ const char* password = "plant1234";
 
 WebServer server(80);
 
-int t = 3900;
+// SOIL CALIBRATION (check serial monitor and change)
+int soilDry = 4095;    // reading in dry soil
+int soilWet = 1500;    // reading in wet soil
+int startBelow = 35;   // pump starts below this moisture %
+
+// WATER SENSOR: set to about half of the "Water:" value when dipped
+int waterLimit = 2000;
+
 int val = 0;
 int val2 = 0;
 int moisture = 0;
 
 bool pumpStatus = false;
-bool waterLow = false;
+bool soaking = false;
+bool waterLow = true;
+
+unsigned long pumpTimer = 0;
+unsigned long readTimer = 0;
 
 const char webpage[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -232,9 +242,9 @@ PUMP OFF
 WATER LEVEL SENSOR
 </div>
 
-<div id="water" class="status available">
+<div id="water" class="status low">
 
-CHECKING...
+WATER UNAVAILABLE
 
 </div>
 
@@ -284,7 +294,7 @@ SYSTEM STATUS
 style="font-size:19px"
 id="system">
 
-Monitoring...
+Please Refill Tank
 
 </div>
 
@@ -344,7 +354,7 @@ let system = document.getElementById("system");
 
 if(data.waterLow == 1) {
 
-water.innerText = "WATER LEVEL LOW";
+water.innerText = "WATER UNAVAILABLE";
 
 water.className = "status low";
 
@@ -369,9 +379,19 @@ pump.innerText = "PUMP ON";
 
 pump.className = "status on";
 
+system.innerText = "Watering In Progress";
+
+}
+
+else if(data.soaking == 1) {
+
+pump.innerText = "SOAKING";
+
+pump.className = "status off";
+
 if(data.waterLow == 0) {
 
-system.innerText = "Watering In Progress";
+system.innerText = "Waiting For Water To Soak";
 
 }
 
@@ -397,7 +417,7 @@ document.getElementById("system").innerText =
 }
 
 
-setInterval(updateData, 1000);
+setInterval(updateData, 500);
 
 updateData();
 
@@ -406,6 +426,67 @@ updateData();
 </body>
 </html>
 )rawliteral";
+
+
+// AVERAGE READING TO STOP JUMPING VALUES
+int readAvg(int pin) {
+
+  long total = 0;
+
+  for (int i = 0; i < 20; i++) {
+    total += analogRead(pin);
+    delay(2);
+  }
+
+  return total / 20;
+}
+
+
+void readSensors() {
+
+  val = readAvg(s);
+
+  // water sensor: near 0 when dry, rises in water
+  val2 = readAvg(s2);
+
+  if (val2 < 200) val2 = 0;
+
+  waterLow = (val2 < waterLimit);
+
+  moisture = map(val, soilDry, soilWet, 0, 100);
+  moisture = constrain(moisture, 0, 100);
+
+  Serial.print("Soil: ");
+  Serial.print(val);
+  Serial.print(" | Moisture: ");
+  Serial.print(moisture);
+  Serial.print("% | Water: ");
+  Serial.print(val2);
+  Serial.print(" | Pump: ");
+  Serial.println(pumpStatus ? "ON" : "OFF");
+}
+
+
+// 5 SEC PUMP, THEN 10 SEC SOAK
+void controlPump() {
+
+  unsigned long now = millis();
+
+  if (pumpStatus && (waterLow || now - pumpTimer >= 5000)) {
+    pumpStatus = false;
+    soaking = true;
+    pumpTimer = now;
+  }
+  else if (soaking && now - pumpTimer >= 10000) {
+    soaking = false;
+  }
+  else if (!pumpStatus && !soaking && !waterLow && moisture < startBelow) {
+    pumpStatus = true;
+    pumpTimer = now;
+  }
+
+  digitalWrite(rl, pumpStatus ? HIGH : LOW);
+}
 
 
 void setup() {
@@ -418,123 +499,36 @@ void setup() {
 
   digitalWrite(rl, LOW);
 
+  readSensors();
+
   WiFi.softAP(ssid, password);
 
   Serial.println("WiFi Started");
-
   Serial.print("IP Address: ");
-
   Serial.println(WiFi.softAPIP());
 
 
   server.on("/", []() {
 
-    server.send_P(
-      200,
-      "text/html",
-      webpage
-    );
+    server.send_P(200, "text/html", webpage);
 
   });
 
 
   server.on("/data", []() {
 
-    val = analogRead(s);
-
-    val2 = analogRead(s2);
-
-
-    // CHECK WATER LEVEL
-
-    waterLow = (val2 < 2000);
-
-
-    // PUMP CONTROL
-
-    if(waterLow) {
-
-      pumpStatus = false;
-
-    }
-
-    else if(val > t) {
-
-      pumpStatus = true;
-
-    }
-
-    else {
-
-      pumpStatus = false;
-
-    }
-
-
-    digitalWrite(
-      rl,
-      pumpStatus ? HIGH : LOW
-    );
-
-
-    // SOIL MOISTURE PERCENTAGE
-
-    moisture = map(
-      val,
-      4095,
-      0,
-      0,
-      100
-    );
-
-    moisture = constrain(
-      moisture,
-      0,
-      100
-    );
-
-
-    // JSON DATA
-
     String json = "{";
 
     json += "\"sensor\":" + String(val) + ",";
-
     json += "\"waterSensor\":" + String(val2) + ",";
-
     json += "\"moisture\":" + String(moisture) + ",";
-
-    json += "\"waterLow\":" +
-            String(waterLow ? 1 : 0) + ",";
-
-    json += "\"pump\":" +
-            String(pumpStatus ? 1 : 0);
+    json += "\"waterLow\":" + String(waterLow ? 1 : 0) + ",";
+    json += "\"pump\":" + String(pumpStatus ? 1 : 0) + ",";
+    json += "\"soaking\":" + String(soaking ? 1 : 0);
 
     json += "}";
 
-
-    server.send(
-      200,
-      "application/json",
-      json
-    );
-
-
-    // SERIAL MONITOR
-
-    Serial.print("Soil: ");
-
-    Serial.print(val);
-
-    Serial.print(" | Water: ");
-
-    Serial.print(val2);
-
-    Serial.print(" | Pump: ");
-
-    Serial.println(
-      pumpStatus ? "ON" : "OFF"
-    );
+    server.send(200, "application/json", json);
 
   });
 
@@ -549,5 +543,12 @@ void setup() {
 void loop() {
 
   server.handleClient();
+
+  if (millis() - readTimer >= 200) {
+    readTimer = millis();
+    readSensors();
+  }
+
+  controlPump();
 
 }
